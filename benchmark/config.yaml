@@ -1,7 +1,11 @@
+"""
+Benchmark configuration for Qwen VLM segment-based inference.
+"""
+
 models:
   - Qwen/Qwen2.5-VL-7B-Instruct
   - Qwen/Qwen3-VL-7B-Instruct
-  # - Qwen/Qwen-VL-4B   # Uncomment if available
+  # - Qwen/Qwen-VL-4B  # Uncomment if available
 
 quantizations:
   - fp16
@@ -10,9 +14,30 @@ quantizations:
 
 batch_sizes:
   - 1
-  - 2
   - 4
   - 8
 
-max_new_tokens: 100
-prompt: "Describe what is happening in this image in detail."
+# Maximum tokens to generate per segment
+max_tokens: 200
+
+# Segment analysis prompt
+segment_prompt: |
+  Analyze these frames from a retail store video segment.
+  Provide a concise summary of:
+  - Customer behavior and interactions
+  - Staff activities and locations
+  - Any notable events or violations
+  - Overall store activity level
+  
+  Keep response detailed but focused.
+
+# Hardware target
+hardware_info:
+  processor: "Intel Core Ultra 285H"
+  device_type: "Intel NUC"
+
+# Results output paths
+output_paths:
+  results_csv: "benchmark/results.csv"
+  report_markdown: "benchmark/report.md"
+  chart_image: "benchmark/performance_chart.png"
