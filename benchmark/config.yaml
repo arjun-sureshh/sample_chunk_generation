@@ -1,0 +1,18 @@
+models:
+  - Qwen/Qwen2.5-VL-7B-Instruct
+  - Qwen/Qwen3-VL-7B-Instruct
+  # - Qwen/Qwen-VL-4B   # Uncomment if available
+
+quantizations:
+  - fp16
+  - int8
+  - 4bit
+
+batch_sizes:
+  - 1
+  - 2
+  - 4
+  - 8
+
+max_new_tokens: 100
+prompt: "Describe what is happening in this image in detail."

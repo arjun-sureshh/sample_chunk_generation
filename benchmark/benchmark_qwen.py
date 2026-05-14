@@ -1,0 +1,247 @@
+import csv
+import threading
+import time
+from pathlib import Path
+
+import torch
+import yaml
+from PIL import Image
+from transformers import AutoModelForVision2Seq, AutoProcessor, TextIteratorStreamer
+
+from metrics import calculate_total_latency, calculate_tokens_per_second, calculate_ttft
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.yaml"
+RESULTS_CSV = BASE_DIR / "results.csv"
+IMAGE_DIR = BASE_DIR / "test_images"
+
+
+def load_config():
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def load_images(image_dir: Path):
+    image_paths = sorted(
+        [p for p in image_dir.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}]
+    )
+    images = []
+
+    for path in image_paths:
+        try:
+            image = Image.open(path).convert("RGB")
+            images.append((path, image))
+        except Exception as exc:
+            print(f"[WARNING] Skipping image {path}: {exc}")
+
+    return images
+
+
+def ensure_results_file():
+    if not RESULTS_CSV.exists():
+        with open(RESULTS_CSV, "w", newline="", encoding="utf-8") as csvfile:
+            writer = csv.writer(csvfile)
+            writer.writerow([
+                "model",
+                "quantization",
+                "batch_size",
+                "ttft_seconds",
+                "tokens_per_second",
+                "total_latency_seconds",
+                "generated_tokens",
+            ])
+
+
+def append_result(row):
+    with open(RESULTS_CSV, "a", newline="", encoding="utf-8") as csvfile:
+        writer = csv.writer(csvfile)
+        writer.writerow(row)
+
+
+def prepare_inputs(processor, images, prompt, device):
+    texts = [prompt] * len(images)
+
+    inputs = processor(
+        images=images,
+        text=texts,
+        return_tensors="pt",
+        padding=True,
+    )
+
+    return inputs.to(device)
+
+
+def load_model(model_name: str, quantization: str, device: str):
+    load_kwargs = {
+        "trust_remote_code": True,
+    }
+
+    if quantization == "fp16":
+        if device == "cpu":
+            print("[WARN] FP16 is not supported on CPU; using float32 instead.")
+            load_kwargs["torch_dtype"] = torch.float32
+        else:
+            load_kwargs["torch_dtype"] = torch.float16
+    elif quantization == "int8":
+        load_kwargs["load_in_8bit"] = True
+    elif quantization == "4bit":
+        load_kwargs["load_in_4bit"] = True
+        load_kwargs["bnb_4bit_compute_dtype"] = torch.float16
+        load_kwargs["bnb_4bit_use_double_quant"] = True
+
+    if device == "cuda":
+        load_kwargs["device_map"] = "auto"
+    else:
+        load_kwargs["device_map"] = {"": "cpu"}
+
+    print(f"[MODEL] Loading {model_name} ({quantization})")
+    processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+    model = AutoModelForVision2Seq.from_pretrained(model_name, **load_kwargs)
+    model.eval()
+
+    return processor, model
+
+
+def run_generation(model, processor, images, prompt, max_new_tokens):
+    device = next(model.parameters()).device
+    inputs = prepare_inputs(processor, images, prompt, device)
+
+    streamer = TextIteratorStreamer(
+        processor.tokenizer,
+        skip_prompt=True,
+        skip_special_tokens=True,
+    )
+
+    generation_kwargs = {
+        **inputs,
+        "max_new_tokens": max_new_tokens,
+        "streamer": streamer,
+        "do_sample": False,
+        "temperature": 0.0,
+    }
+
+    generation_result = {}
+
+    def generate_thread():
+        generation_result["sequences"] = model.generate(**generation_kwargs)
+
+    thread = threading.Thread(target=generate_thread)
+    start_time = time.perf_counter()
+    thread.start()
+
+    first_token_time = None
+    generated_chunks = []
+
+    for chunk in streamer:
+        if first_token_time is None:
+            first_token_time = time.perf_counter()
+        generated_chunks.append(chunk)
+
+    thread.join()
+    end_time = time.perf_counter()
+
+    generated_text = "".join(generated_chunks).strip()
+
+    if not generated_text and "sequences" in generation_result:
+        generated_text = processor.tokenizer.batch_decode(
+            generation_result["sequences"], skip_special_tokens=True
+        )[0].strip()
+
+    if "sequences" in generation_result:
+        generated_tokens = generation_result["sequences"].shape[-1]
+    else:
+        generated_tokens = 0
+
+    if generated_text:
+        tokenized = processor.tokenizer(
+            generated_text,
+            return_tensors="pt",
+            padding=False,
+        )
+        generated_tokens = tokenized.input_ids.shape[-1]
+
+    if first_token_time is None:
+        first_token_time = end_time
+
+    total_latency = calculate_total_latency(start_time, end_time)
+    ttft = calculate_ttft(start_time, first_token_time)
+    generation_time = max(end_time - first_token_time, 1e-9)
+    tokens_per_second = calculate_tokens_per_second(generated_tokens, generation_time)
+
+    return {
+        "ttft_seconds": round(ttft, 6),
+        "total_latency_seconds": round(total_latency, 6),
+        "tokens_per_second": round(tokens_per_second, 6),
+        "generated_tokens": int(generated_tokens),
+        "generated_text": generated_text,
+    }
+
+
+def repeat_images(images, batch_size):
+    if len(images) >= batch_size:
+        return [img for _, img in images[:batch_size]]
+
+    repeated = [img for _, img in images]
+    while len(repeated) < batch_size:
+        repeated.extend([img for _, img in images])
+    return repeated[:batch_size]
+
+
+def get_device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def run_benchmark():
+    config = load_config()
+    models = config.get("models", [])
+    quantizations = config.get("quantizations", [])
+    batch_sizes = config.get("batch_sizes", [])
+    max_new_tokens = config.get("max_new_tokens", 100)
+    prompt = config.get("prompt", "Describe what is happening in this image in detail.")
+
+    images = load_images(IMAGE_DIR)
+    if not images:
+        raise FileNotFoundError(
+            f"No images found in {IMAGE_DIR}. Add JPG/PNG images to benchmark/test_images/."
+        )
+
+    ensure_results_file()
+    device = get_device()
+    print(f"[SETUP] Device: {device}")
+    print(f"[SETUP] Found {len(images)} images for benchmarking.")
+
+    for model_name in models:
+        for quantization in quantizations:
+            print(f"\nTesting model: {model_name}")
+            print(f"Quantization: {quantization}")
+
+            processor, model = load_model(model_name, quantization, device)
+
+            for batch_size in batch_sizes:
+                print(f"Batch size: {batch_size}")
+
+                batch_images = repeat_images(images, batch_size)
+                result = run_generation(model, processor, batch_images, prompt, max_new_tokens)
+
+                print(f"TTFT: {result['ttft_seconds']}s")
+                print(f"Tokens/sec: {result['tokens_per_second']}")
+                print(f"Total latency: {result['total_latency_seconds']}s")
+
+                append_result([
+                    model_name,
+                    quantization,
+                    batch_size,
+                    result["ttft_seconds"],
+                    result["tokens_per_second"],
+                    result["total_latency_seconds"],
+                    result["generated_tokens"],
+                ])
+
+            del model
+            torch.cuda.empty_cache()
+
+    print("\n[COMPLETE] Benchmarking finished. Results saved to benchmark/results.csv")
+
+
+if __name__ == "__main__":
+    run_benchmark()
