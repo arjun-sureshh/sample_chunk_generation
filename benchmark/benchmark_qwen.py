@@ -1,12 +1,13 @@
 import csv
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import torch
 import yaml
 from PIL import Image
-from transformers import AutoModelForVision2Seq, AutoProcessor, TextIteratorStreamer
+from transformers import AutoModelForImageTextToText, AutoProcessor, TextIteratorStreamer
 
 from metrics import calculate_total_latency, calculate_tokens_per_second, calculate_ttft
 
@@ -38,18 +39,18 @@ def load_images(image_dir: Path):
 
 
 def ensure_results_file():
-    if not RESULTS_CSV.exists():
-        with open(RESULTS_CSV, "w", newline="", encoding="utf-8") as csvfile:
-            writer = csv.writer(csvfile)
-            writer.writerow([
-                "model",
-                "quantization",
-                "batch_size",
-                "ttft_seconds",
-                "tokens_per_second",
-                "total_latency_seconds",
-                "generated_tokens",
-            ])
+    with open(RESULTS_CSV, "w", newline="", encoding="utf-8") as csvfile:
+        writer = csv.writer(csvfile)
+        writer.writerow([
+            "timestamp",
+            "model_name",
+            "quantization",
+            "batch_size",
+            "ttft_seconds",
+            "tokens_per_second",
+            "total_latency_seconds",
+            "generated_tokens",
+        ])
 
 
 def append_result(row):
@@ -59,11 +60,29 @@ def append_result(row):
 
 
 def prepare_inputs(processor, images, prompt, device):
-    texts = [prompt] * len(images)
+    # Build one message per image using the chat template (required by Qwen2-VL)
+    all_texts = []
+    all_images = []
+
+    for img in images:
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image", "image": img},
+                ],
+            }
+        ]
+        text = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        all_texts.append(text)
+        all_images.append(img)
 
     inputs = processor(
-        images=images,
-        text=texts,
+        text=all_texts,
+        images=all_images,
         return_tensors="pt",
         padding=True,
     )
@@ -96,15 +115,25 @@ def load_model(model_name: str, quantization: str, device: str):
 
     print(f"[MODEL] Loading {model_name} ({quantization})")
     processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
-    model = AutoModelForVision2Seq.from_pretrained(model_name, **load_kwargs)
+    model = AutoModelForImageTextToText.from_pretrained(model_name, **load_kwargs)
     model.eval()
 
     return processor, model
 
 
-def run_generation(model, processor, images, prompt, max_new_tokens):
-    device = next(model.parameters()).device
-    inputs = prepare_inputs(processor, images, prompt, device)
+def run_single_image(model, processor, image, prompt, max_new_tokens, device):
+    """Run inference on a single image using streaming to capture TTFT."""
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image", "image": image},
+            ],
+        }
+    ]
+    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = processor(text=[text], images=[image], return_tensors="pt").to(device)
 
     streamer = TextIteratorStreamer(
         processor.tokenizer,
@@ -112,18 +141,15 @@ def run_generation(model, processor, images, prompt, max_new_tokens):
         skip_special_tokens=True,
     )
 
-    generation_kwargs = {
-        **inputs,
-        "max_new_tokens": max_new_tokens,
-        "streamer": streamer,
-        "do_sample": False,
-        "temperature": 0.0,
-    }
-
     generation_result = {}
 
     def generate_thread():
-        generation_result["sequences"] = model.generate(**generation_kwargs)
+        generation_result["sequences"] = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            streamer=streamer,
+            do_sample=False,
+        )
 
     thread = threading.Thread(target=generate_thread)
     start_time = time.perf_counter()
@@ -142,38 +168,52 @@ def run_generation(model, processor, images, prompt, max_new_tokens):
 
     generated_text = "".join(generated_chunks).strip()
 
-    if not generated_text and "sequences" in generation_result:
-        generated_text = processor.tokenizer.batch_decode(
-            generation_result["sequences"], skip_special_tokens=True
-        )[0].strip()
-
     if "sequences" in generation_result:
         generated_tokens = generation_result["sequences"].shape[-1]
     else:
-        generated_tokens = 0
-
-    if generated_text:
-        tokenized = processor.tokenizer(
-            generated_text,
-            return_tensors="pt",
-            padding=False,
-        )
-        generated_tokens = tokenized.input_ids.shape[-1]
+        generated_tokens = len(processor.tokenizer(generated_text).input_ids)
 
     if first_token_time is None:
         first_token_time = end_time
 
-    total_latency = calculate_total_latency(start_time, end_time)
-    ttft = calculate_ttft(start_time, first_token_time)
-    generation_time = max(end_time - first_token_time, 1e-9)
-    tokens_per_second = calculate_tokens_per_second(generated_tokens, generation_time)
+    return {
+        "start": start_time,
+        "first_token": first_token_time,
+        "end": end_time,
+        "tokens": generated_tokens,
+        "text": generated_text,
+    }
+
+
+def run_generation(model, processor, images, prompt, max_new_tokens):
+    device = next(model.parameters()).device
+
+    batch_start = time.perf_counter()
+    first_token_time = None
+    total_tokens = 0
+
+    for img in images:
+        r = run_single_image(model, processor, img, prompt, max_new_tokens, device)
+        if first_token_time is None:
+            first_token_time = r["first_token"]
+        total_tokens += r["tokens"]
+
+    batch_end = time.perf_counter()
+
+    if first_token_time is None:
+        first_token_time = batch_end
+
+    total_latency = calculate_total_latency(batch_start, batch_end)
+    ttft = calculate_ttft(batch_start, first_token_time)
+    generation_time = max(batch_end - first_token_time, 1e-9)
+    tokens_per_second = calculate_tokens_per_second(total_tokens, generation_time)
 
     return {
         "ttft_seconds": round(ttft, 6),
         "total_latency_seconds": round(total_latency, 6),
         "tokens_per_second": round(tokens_per_second, 6),
-        "generated_tokens": int(generated_tokens),
-        "generated_text": generated_text,
+        "generated_tokens": int(total_tokens),
+        "generated_text": "",
     }
 
 
@@ -228,6 +268,7 @@ def run_benchmark():
                 print(f"Total latency: {result['total_latency_seconds']}s")
 
                 append_result([
+                    datetime.utcnow().isoformat(),
                     model_name,
                     quantization,
                     batch_size,

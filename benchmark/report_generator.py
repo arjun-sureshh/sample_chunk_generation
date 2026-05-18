@@ -368,39 +368,39 @@ def generate_report(results_csv: Path, output_markdown: Path):
     report_lines.append("## Models Tested\n")
     for model in models:
         report_lines.append(f"- {model}\n")
-    report_lines.append()
+    report_lines.append("\n")
     
     # Quantizations tested
     quantizations = get_unique_values(results, "quantization")
     report_lines.append("## Quantization Modes\n")
     for quant in quantizations:
         report_lines.append(f"- {quant.upper()}\n")
-    report_lines.append()
+    report_lines.append("\n")
     
     # Batch sizes tested
     batch_sizes = get_unique_values(results, "batch_size")
     report_lines.append("## Batch Sizes Tested\n")
     for batch in batch_sizes:
         report_lines.append(f"- {batch} image(s)\n")
-    report_lines.append()
+    report_lines.append("\n")
     
     # Results tables
     report_lines.append("## Results\n")
     report_lines.append("### Model Comparison (Single Image)\n")
     report_lines.append(create_model_comparison_table(results))
-    report_lines.append()
+    report_lines.append("\n")
     
     report_lines.append("### Batch Size Impact (FP16)\n")
     report_lines.append(create_batch_size_table(results))
-    report_lines.append()
+    report_lines.append("\n")
     
     report_lines.append("### Quantization Impact\n")
     report_lines.append(create_quantization_table(results))
-    report_lines.append()
+    report_lines.append("\n")
     
     # Findings
     report_lines.append(summarize_findings(results))
-    report_lines.append()
+    report_lines.append("\n")
     
     report_content = "".join(report_lines)
     
