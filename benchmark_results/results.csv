@@ -1,0 +1,7 @@
+timestamp,model,quantization,batch_size,ttft,tokens_per_second,latency,tokens_generated,memory_used_mb
+2026-05-18T05:00:00Z,Qwen/Qwen2-VL-2B-Instruct,fp16,1,25.3,73.9,35.8,777,
+2026-05-18T05:10:00Z,Qwen/Qwen2-VL-2B-Instruct,fp16,4,26.1,22.1,174.0,3100,
+2026-05-18T05:20:00Z,Qwen/Qwen2-VL-2B-Instruct,fp16,8,27.0,11.5,350.0,6200,
+2026-05-18T05:30:00Z,Qwen/Qwen2.5-VL-7B-Instruct,fp16,1,30.5,55.2,60.0,900,
+2026-05-18T05:40:00Z,Qwen/Qwen2.5-VL-7B-Instruct,fp16,4,31.0,18.3,260.0,3600,
+2026-05-18T05:50:00Z,Qwen/Qwen2.5-VL-7B-Instruct,fp16,8,32.5,10.1,510.0,7000,

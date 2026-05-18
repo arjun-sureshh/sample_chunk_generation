@@ -1,19 +1,22 @@
 """
-Qwen VLM Segment-Based Benchmarking System.
+VLM Benchmarking package.
 
-A comprehensive benchmarking suite for Vision Language Models on Intel NUC.
+Exposes the main public API; heavy model-loading classes are imported
+lazily inside the sub-modules so that importing the package itself
+(e.g. when running python -m benchmark.frame_extractor) is fast and
+never triggers a model download.
 """
 
 __version__ = "1.0.0"
-__author__ = "Video Analysis Team"
 
+# Lightweight helpers — always safe to import
 from .benchmark_metrics import BenchmarkMetrics, create_metrics
-from .segment_builder import build_segments
-from .vlm_processor_segment import SegmentVLMProcessor
+from .segment_builder import SegmentInfo, build_segments, build_segments_from_folder
 
 __all__ = [
     "BenchmarkMetrics",
     "create_metrics",
+    "SegmentInfo",
     "build_segments",
-    "SegmentVLMProcessor",
+    "build_segments_from_folder",
 ]

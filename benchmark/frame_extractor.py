@@ -178,20 +178,26 @@ def extract_all_videos(
 
 def main():
     """Main entry point for frame extraction."""
+    # Default paths resolved relative to this file so that
+    # `python -m benchmark.frame_extractor` works from any CWD.
+    _here = Path(__file__).parent
+    _default_videos = str(_here / "videos")
+    _default_frames = str(_here / "frames")
+
     parser = argparse.ArgumentParser(
         description="Extract frames from videos in a folder"
     )
     parser.add_argument(
         "--video_folder",
         type=str,
-        default="./videos",
-        help="Folder containing video files (default: ./videos)",
+        default=_default_videos,
+        help=f"Folder containing video files (default: {_default_videos})",
     )
     parser.add_argument(
         "--output_folder",
         type=str,
-        default="./frames",
-        help="Output folder for extracted frames (default: ./frames)",
+        default=_default_frames,
+        help=f"Output folder for extracted frames (default: {_default_frames})",
     )
     parser.add_argument(
         "--fps",

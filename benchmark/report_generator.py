@@ -1,10 +1,14 @@
 """
-Report Generator
+Report Generator — reads results.csv and produces a markdown report + charts.
 
-Reads results.csv and generates comprehensive markdown report with tables and charts.
+Usage (from sample_chunk_generation/):
+    python -m benchmark.report_generator
+    python -m benchmark.report_generator --results path/to/results.csv
+                                          --output  path/to/report.md
 
-Usage:
-    python report_generator.py --results ./benchmark_results/results.csv --output ./benchmark_results/report.md
+Can also be called programmatically:
+    from benchmark.report_generator import generate_report
+    generate_report(results_csv, output_markdown)
 """
 
 import argparse
@@ -12,448 +16,378 @@ import csv
 import logging
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 try:
-    import matplotlib.pyplot as plt
     import matplotlib
-    matplotlib.use('Agg')
-    MATPLOTLIB_AVAILABLE = True
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    _HAS_MPL = True
 except ImportError:
-    MATPLOTLIB_AVAILABLE = False
+    _HAS_MPL = False
 
 logger = logging.getLogger(__name__)
 
+# canonical column names written by benchmark_runner.py
+_COL_MODEL   = "model"
+_COL_QUANT   = "quantization"
+_COL_BATCH   = "batch_size"
+_COL_TTFT    = "ttft"
+_COL_TPS     = "tokens_per_second"
+_COL_LATENCY = "latency"
+_COL_TOKENS  = "tokens_generated"
+_COL_MEM     = "memory_used_mb"
 
-def setup_logging():
-    """Configure logging."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="[%(levelname)s] %(message)s",
-    )
+_COLORS = ["#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B2"]
 
 
-def load_results_csv(csv_path: Path) -> List[Dict]:
-    """
-    Load results from CSV file.
-    
-    Args:
-        csv_path: Path to results CSV
-        
-    Returns:
-        List of result dictionaries
-    """
-    results = []
-    
+# ──────────────────────────────────────────────────────────────────────
+# CSV loading
+# ──────────────────────────────────────────────────────────────────────
+
+def _load(csv_path: Path) -> List[Dict]:
+    rows: List[Dict] = []
     if not csv_path.exists():
         logger.error(f"Results file not found: {csv_path}")
-        return results
-    
+        return rows
+
     with open(csv_path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        for row in reader:
-            # Convert numeric strings to numbers
+        for raw in reader:
             try:
-                row["batch_size"] = int(row.get("batch_size", 1))
-                row["ttft_seconds"] = float(row.get("ttft_seconds", 0))
-                row["tokens_per_second"] = float(row.get("tokens_per_second", 0))
-                row["total_latency_seconds"] = float(row.get("total_latency_seconds", 0))
-                row["tokens_generated"] = int(row.get("tokens_generated", 0))
-                
-                if row.get("memory_used_mb"):
-                    row["memory_used_mb"] = float(row["memory_used_mb"])
-                if row.get("peak_memory_mb"):
-                    row["peak_memory_mb"] = float(row["peak_memory_mb"])
-            except ValueError as e:
-                logger.warning(f"Could not parse row: {e}")
+                row = dict(raw)
+                row[_COL_BATCH]   = int(row.get(_COL_BATCH, 1))
+                row[_COL_TTFT]    = float(row.get(_COL_TTFT, 0))
+                row[_COL_TPS]     = float(row.get(_COL_TPS, 0))
+                row[_COL_LATENCY] = float(row.get(_COL_LATENCY, 0))
+                row[_COL_TOKENS]  = int(row.get(_COL_TOKENS, 0))
+                mem = row.get(_COL_MEM, "")
+                row[_COL_MEM] = float(mem) if mem else None
+            except (ValueError, KeyError):
                 continue
-            
-            results.append(row)
-    
-    return results
+            rows.append(row)
+
+    return rows
 
 
-def get_unique_values(results: List[Dict], key: str):
-    """Get unique values for a key, sorted."""
-    return sorted(set(r.get(key) for r in results if r.get(key)))
+def _uniq(rows: List[Dict], key: str) -> list:
+    seen, out = set(), []
+    for r in rows:
+        v = r.get(key)
+        if v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
 
 
-def create_model_comparison_table(results: List[Dict]) -> str:
-    """Create table comparing models at batch size 1."""
-    models = get_unique_values(results, "model_name")
-    quantizations = get_unique_values(results, "quantization")
-    
-    # Filter for batch_size = 1
-    filtered = [r for r in results if r.get("batch_size") == 1]
-    
-    if not filtered:
-        return "No single-image benchmark results available.\n"
-    
+# ──────────────────────────────────────────────────────────────────────
+# Markdown tables
+# ──────────────────────────────────────────────────────────────────────
+
+def _table_model_comparison(rows: List[Dict]) -> str:
+    """Single-image (batch=1) comparison across all models and quantizations."""
+    subset = [r for r in rows if r[_COL_BATCH] == 1]
+    if not subset:
+        return "_No batch=1 results available._\n"
+
+    models = _uniq(subset, _COL_MODEL)
+    quants = _uniq(subset, _COL_QUANT)
+
     lines = [
-        "| Model | Quantization | TTFT (s) | Tokens/sec | Latency (s) | Tokens |",
-        "|-------|--------------|----------|------------|-------------|--------|",
+        "| Model | Quantization | TTFT (s) | Tokens/s | Latency (s) | Tokens | Memory (MB) |",
+        "|-------|--------------|----------|----------|-------------|--------|-------------|",
     ]
-    
-    for model in models:
-        for quant in quantizations:
-            row_data = [
-                r for r in filtered
-                if r.get("model_name") == model and r.get("quantization") == quant
-            ]
-            
-            if row_data:
-                r = row_data[0]
-                model_short = model.split("/")[-1]
-                lines.append(
-                    f"| {model_short} | {quant} | "
-                    f"{r['ttft_seconds']:.4f} | {r['tokens_per_second']:.2f} | "
-                    f"{r['total_latency_seconds']:.4f} | {r['tokens_generated']} |"
-                )
-    
+    for m in models:
+        for q in quants:
+            hits = [r for r in subset if r[_COL_MODEL] == m and r[_COL_QUANT] == q]
+            if not hits:
+                continue
+            r = hits[0]
+            short = m.split("/")[-1]
+            mem = f"{r[_COL_MEM]:.0f}" if r[_COL_MEM] else "—"
+            lines.append(
+                f"| {short} | {q} "
+                f"| {r[_COL_TTFT]:.4f} "
+                f"| {r[_COL_TPS]:.2f} "
+                f"| {r[_COL_LATENCY]:.4f} "
+                f"| {r[_COL_TOKENS]} "
+                f"| {mem} |"
+            )
     return "\n".join(lines) + "\n"
 
 
-def create_batch_size_table(results: List[Dict]) -> str:
-    """Create table showing impact of batch size."""
-    models = get_unique_values(results, "model_name")
-    batch_sizes = get_unique_values(results, "batch_size")
-    
-    # Use FP16 for comparison
-    filtered = [
-        r for r in results if r.get("quantization") == "fp16"
-    ]
-    
-    if not filtered:
-        return "No FP16 results available.\n"
-    
+def _table_batch_impact(rows: List[Dict]) -> str:
+    """Effect of batch size using fp16 quantization."""
+    subset = [r for r in rows if r[_COL_QUANT] == "fp16"]
+    if not subset:
+        return "_No fp16 results available._\n"
+
+    models = _uniq(subset, _COL_MODEL)
+    batches = sorted(_uniq(subset, _COL_BATCH))
+
     lines = [
-        "| Model | Batch Size | TTFT (s) | Tokens/sec | Latency (s) |",
-        "|-------|------------|----------|------------|-------------|",
+        "| Model | Batch | TTFT (s) | Tokens/s | Latency (s) |",
+        "|-------|-------|----------|----------|-------------|",
     ]
-    
-    for model in models:
-        for batch in batch_sizes:
-            row_data = [
-                r for r in filtered
-                if r.get("model_name") == model and r.get("batch_size") == batch
-            ]
-            
-            if row_data:
-                r = row_data[0]
-                model_short = model.split("/")[-1]
-                lines.append(
-                    f"| {model_short} | {batch} | "
-                    f"{r['ttft_seconds']:.4f} | {r['tokens_per_second']:.2f} | "
-                    f"{r['total_latency_seconds']:.4f} |"
-                )
-    
+    for m in models:
+        for b in batches:
+            hits = [r for r in subset if r[_COL_MODEL] == m and r[_COL_BATCH] == b]
+            if not hits:
+                continue
+            r = hits[0]
+            short = m.split("/")[-1]
+            lines.append(
+                f"| {short} | {b} "
+                f"| {r[_COL_TTFT]:.4f} "
+                f"| {r[_COL_TPS]:.2f} "
+                f"| {r[_COL_LATENCY]:.4f} |"
+            )
     return "\n".join(lines) + "\n"
 
 
-def create_quantization_table(results: List[Dict]) -> str:
-    """Create table showing impact of quantization."""
-    models = get_unique_values(results, "model_name")
-    quantizations = get_unique_values(results, "quantization")
-    batch_sizes = get_unique_values(results, "batch_size")
-    
-    # Use batch_size = 4 if available, else first available
-    target_batch = 4 if 4 in batch_sizes else (batch_sizes[0] if batch_sizes else 1)
-    
-    filtered = [r for r in results if r.get("batch_size") == target_batch]
-    
-    if not filtered:
-        return f"No results for batch size {target_batch}.\n"
-    
+def _table_quant_impact(rows: List[Dict]) -> str:
+    """Effect of quantization at a fixed batch size (4 preferred, else first available)."""
+    batches = sorted(_uniq(rows, _COL_BATCH))
+    target  = 4 if 4 in batches else (batches[0] if batches else 1)
+    subset  = [r for r in rows if r[_COL_BATCH] == target]
+    if not subset:
+        return f"_No results for batch={target}._\n"
+
+    models = _uniq(subset, _COL_MODEL)
+    quants = _uniq(subset, _COL_QUANT)
+
     lines = [
-        f"| Model | Quantization | TTFT (s) | Tokens/sec | Latency (s) |",
-        "|-------|--------------|----------|------------|-------------|",
+        f"| Model | Quantization | TTFT (s) | Tokens/s | Latency (s) | Memory (MB) |",
+        "|-------|--------------|----------|----------|-------------|-------------|",
     ]
-    
-    for model in models:
-        for quant in quantizations:
-            row_data = [
-                r for r in filtered
-                if r.get("model_name") == model and r.get("quantization") == quant
-            ]
-            
-            if row_data:
-                r = row_data[0]
-                model_short = model.split("/")[-1]
-                lines.append(
-                    f"| {model_short} | {quant} | "
-                    f"{r['ttft_seconds']:.4f} | {r['tokens_per_second']:.2f} | "
-                    f"{r['total_latency_seconds']:.4f} |"
-                )
-    
+    for m in models:
+        for q in quants:
+            hits = [r for r in subset if r[_COL_MODEL] == m and r[_COL_QUANT] == q]
+            if not hits:
+                continue
+            r = hits[0]
+            short = m.split("/")[-1]
+            mem = f"{r[_COL_MEM]:.0f}" if r[_COL_MEM] else "—"
+            lines.append(
+                f"| {short} | {q} "
+                f"| {r[_COL_TTFT]:.4f} "
+                f"| {r[_COL_TPS]:.2f} "
+                f"| {r[_COL_LATENCY]:.4f} "
+                f"| {mem} |"
+            )
     return "\n".join(lines) + "\n"
 
 
-def generate_ttft_chart(results: List[Dict], output_path: Path):
-    """Generate TTFT comparison chart."""
-    if not MATPLOTLIB_AVAILABLE:
-        logger.warning("matplotlib not available; skipping chart generation")
+def _summary(rows: List[Dict]) -> str:
+    if not rows:
+        return ""
+    best_ttft    = min(rows, key=lambda r: r[_COL_TTFT])
+    best_tps     = max(rows, key=lambda r: r[_COL_TPS])
+    best_latency = min(rows, key=lambda r: r[_COL_LATENCY])
+
+    def _fmt(r: Dict) -> str:
+        return (
+            f"`{r[_COL_MODEL].split('/')[-1]}` / "
+            f"`{r[_COL_QUANT]}` / "
+            f"batch={r[_COL_BATCH]}"
+        )
+
+    lines = [
+        "## Key Findings\n",
+        f"- **Fastest TTFT**: {_fmt(best_ttft)} → **{best_ttft[_COL_TTFT]:.4f} s**",
+        f"- **Best throughput**: {_fmt(best_tps)} → **{best_tps[_COL_TPS]:.2f} tok/s**",
+        f"- **Lowest latency**: {_fmt(best_latency)} → **{best_latency[_COL_LATENCY]:.4f} s**",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Charts
+# ──────────────────────────────────────────────────────────────────────
+
+def _bar_chart(
+    rows: List[Dict],
+    metric_col: str,
+    ylabel: str,
+    title: str,
+    out_path: Path,
+    filter_batch: Optional[int] = 1,
+) -> None:
+    if not _HAS_MPL:
         return
-    
-    models = get_unique_values(results, "model_name")
-    quantizations = get_unique_values(results, "quantization")
-    
-    # Filter for batch_size = 1
-    filtered = [r for r in results if r.get("batch_size") == 1]
-    
-    if not filtered:
+
+    subset = [r for r in rows if filter_batch is None or r[_COL_BATCH] == filter_batch]
+    if not subset:
         return
-    
-    fig, ax = plt.subplots(figsize=(12, 6))
-    
-    bar_width = 0.25
-    colors = ["#FF6B6B", "#4ECDC4", "#45B7D1"]
-    
-    for i, quant in enumerate(quantizations):
-        ttfts = []
-        labels = []
-        
-        for model in models:
-            row_data = [
-                r for r in filtered
-                if r.get("model_name") == model and r.get("quantization") == quant
-            ]
-            
-            if row_data:
-                ttfts.append(row_data[0]["ttft_seconds"])
-                if i == 0:
-                    labels.append(model.split("/")[-1])
-        
-        if ttfts:
-            positions = [x + (bar_width * i) for x in range(len(ttfts))]
-            ax.bar(positions, ttfts, bar_width, label=quant.upper(), color=colors[i % len(colors)])
-    
-    ax.set_xlabel("Model", fontsize=12, fontweight="bold")
-    ax.set_ylabel("TTFT (seconds)", fontsize=12, fontweight="bold")
-    ax.set_title("Time To First Token Comparison (Batch Size 1)", fontsize=14, fontweight="bold")
-    ax.set_xticks([x + bar_width for x in range(len(labels))])
-    ax.set_xticklabels(labels, rotation=15, ha="right")
+
+    models = _uniq(subset, _COL_MODEL)
+    quants = _uniq(subset, _COL_QUANT)
+
+    fig, ax = plt.subplots(figsize=(max(8, len(models) * 3), 5))
+    bar_w = 0.8 / max(len(quants), 1)
+
+    for qi, q in enumerate(quants):
+        values, labels = [], []
+        for m in models:
+            hits = [r for r in subset if r[_COL_MODEL] == m and r[_COL_QUANT] == q]
+            if hits:
+                values.append(hits[0][metric_col])
+                labels.append(m.split("/")[-1])
+
+        if not values:
+            continue
+
+        xs = [i + qi * bar_w for i in range(len(values))]
+        ax.bar(xs, values, bar_w, label=q.upper(), color=_COLORS[qi % len(_COLORS)])
+
+    ax.set_xticks([i + bar_w * (len(quants) - 1) / 2 for i in range(len(models))])
+    ax.set_xticklabels([m.split("/")[-1] for m in models], rotation=15, ha="right")
+    ax.set_ylabel(ylabel, fontsize=11)
+    ax.set_title(title, fontsize=13, fontweight="bold")
     ax.legend()
     ax.grid(axis="y", alpha=0.3)
-    
     plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
+    plt.savefig(out_path, dpi=150)
     plt.close()
-    
-    logger.info(f"Chart saved: {output_path}")
+    logger.info(f"Chart saved: {out_path}")
 
 
-def generate_throughput_chart(results: List[Dict], output_path: Path):
-    """Generate tokens/sec comparison chart."""
-    if not MATPLOTLIB_AVAILABLE:
-        logger.warning("matplotlib not available; skipping chart generation")
-        return
-    
-    models = get_unique_values(results, "model_name")
-    quantizations = get_unique_values(results, "quantization")
-    batch_sizes = get_unique_values(results, "batch_size")
-    
-    # Use batch_size = 4 if available
-    target_batch = 4 if 4 in batch_sizes else (batch_sizes[0] if batch_sizes else 1)
-    
-    filtered = [r for r in results if r.get("batch_size") == target_batch]
-    
-    if not filtered:
-        return
-    
-    fig, ax = plt.subplots(figsize=(12, 6))
-    
-    bar_width = 0.25
-    colors = ["#FF6B6B", "#4ECDC4", "#45B7D1"]
-    
-    for i, quant in enumerate(quantizations):
-        tps_list = []
-        labels = []
-        
-        for model in models:
-            row_data = [
-                r for r in filtered
-                if r.get("model_name") == model and r.get("quantization") == quant
-            ]
-            
-            if row_data:
-                tps_list.append(row_data[0]["tokens_per_second"])
-                if i == 0:
-                    labels.append(model.split("/")[-1])
-        
-        if tps_list:
-            positions = [x + (bar_width * i) for x in range(len(tps_list))]
-            ax.bar(positions, tps_list, bar_width, label=quant.upper(), color=colors[i % len(colors)])
-    
-    ax.set_xlabel("Model", fontsize=12, fontweight="bold")
-    ax.set_ylabel("Tokens Per Second", fontsize=12, fontweight="bold")
-    ax.set_title(f"Generation Speed Comparison (Batch Size {target_batch})", fontsize=14, fontweight="bold")
-    ax.set_xticks([x + bar_width for x in range(len(labels))])
-    ax.set_xticklabels(labels, rotation=15, ha="right")
-    ax.legend()
-    ax.grid(axis="y", alpha=0.3)
-    
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
-    plt.close()
-    
-    logger.info(f"Chart saved: {output_path}")
-
-
-def summarize_findings(results: List[Dict]) -> str:
-    """Generate summary of key findings."""
-    if not results:
-        return "No results available for analysis.\n"
-    
-    # Find best in each metric
-    fastest_ttft = min(results, key=lambda r: r.get("ttft_seconds", float('inf')))
-    fastest_tps = max(results, key=lambda r: r.get("tokens_per_second", 0))
-    fastest_latency = min(results, key=lambda r: r.get("total_latency_seconds", float('inf')))
-    
-    summary = []
-    summary.append("## Key Findings\n")
-    
-    model_ttft = fastest_ttft.get("model_name", "Unknown").split("/")[-1]
-    summary.append(
-        f"**Fastest TTFT**: {model_ttft} "
-        f"({fastest_ttft.get('quantization')}, batch={fastest_ttft.get('batch_size')}) "
-        f"→ {fastest_ttft.get('ttft_seconds', 0):.4f}s\n"
+def _chart_ttft(rows: List[Dict], out_dir: Path) -> None:
+    _bar_chart(
+        rows, _COL_TTFT,
+        ylabel="Time To First Token (s)",
+        title="TTFT Comparison — batch=1",
+        out_path=out_dir / "chart_ttft.png",
+        filter_batch=1,
     )
-    
-    model_tps = fastest_tps.get("model_name", "Unknown").split("/")[-1]
-    summary.append(
-        f"**Best Throughput**: {model_tps} "
-        f"({fastest_tps.get('quantization')}, batch={fastest_tps.get('batch_size')}) "
-        f"→ {fastest_tps.get('tokens_per_second', 0):.2f} tokens/sec\n"
-    )
-    
-    model_latency = fastest_latency.get("model_name", "Unknown").split("/")[-1]
-    summary.append(
-        f"**Fastest Total Latency**: {model_latency} "
-        f"({fastest_latency.get('quantization')}, batch={fastest_latency.get('batch_size')}) "
-        f"→ {fastest_latency.get('total_latency_seconds', 0):.4f}s\n"
-    )
-    
-    return "".join(summary)
 
 
-def generate_report(results_csv: Path, output_markdown: Path):
+def _chart_throughput(rows: List[Dict], out_dir: Path) -> None:
+    batches = sorted(_uniq(rows, _COL_BATCH))
+    target  = 4 if 4 in batches else (batches[0] if batches else 1)
+    _bar_chart(
+        rows, _COL_TPS,
+        ylabel="Tokens per Second",
+        title=f"Throughput Comparison — batch={target}",
+        out_path=out_dir / "chart_throughput.png",
+        filter_batch=target,
+    )
+
+
+def _chart_latency(rows: List[Dict], out_dir: Path) -> None:
+    batches = sorted(_uniq(rows, _COL_BATCH))
+    target  = 4 if 4 in batches else (batches[0] if batches else 1)
+    _bar_chart(
+        rows, _COL_LATENCY,
+        ylabel="Total Latency (s)",
+        title=f"Latency Comparison — batch={target}",
+        out_path=out_dir / "chart_latency.png",
+        filter_batch=target,
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Public API
+# ──────────────────────────────────────────────────────────────────────
+
+def generate_report(results_csv: Path, output_markdown: Path) -> bool:
     """
-    Generate comprehensive benchmark report.
-    
-    Args:
-        results_csv: Path to input results CSV
-        output_markdown: Path to output markdown report
+    Read *results_csv* and write a markdown report + charts to the
+    same directory as *output_markdown*.
+
+    Returns True on success, False if no data was found.
     """
-    logger.info(f"Loading results from {results_csv}...")
-    results = load_results_csv(results_csv)
-    
-    if not results:
-        logger.error("No results found!")
+    results_csv     = Path(results_csv)
+    output_markdown = Path(output_markdown)
+
+    rows = _load(results_csv)
+    if not rows:
+        logger.error("No results found — nothing to report.")
         return False
-    
-    logger.info(f"Found {len(results)} benchmark results")
-    
-    # Build report
-    report_lines = []
-    
-    report_lines.append("# VLM Benchmark Report\n\n")
-    
-    report_lines.append("## Benchmark Configuration\n")
-    report_lines.append(f"- **Results file**: {results_csv}\n")
-    report_lines.append(f"- **Generated**: {results[0].get('timestamp', 'Unknown')}\n")
-    report_lines.append(f"- **Total tests**: {len(results)}\n\n")
-    
-    # Models tested
-    models = get_unique_values(results, "model_name")
-    report_lines.append("## Models Tested\n")
-    for model in models:
-        report_lines.append(f"- {model}\n")
-    report_lines.append("\n")
-    
-    # Quantizations tested
-    quantizations = get_unique_values(results, "quantization")
-    report_lines.append("## Quantization Modes\n")
-    for quant in quantizations:
-        report_lines.append(f"- {quant.upper()}\n")
-    report_lines.append("\n")
-    
-    # Batch sizes tested
-    batch_sizes = get_unique_values(results, "batch_size")
-    report_lines.append("## Batch Sizes Tested\n")
-    for batch in batch_sizes:
-        report_lines.append(f"- {batch} image(s)\n")
-    report_lines.append("\n")
-    
-    # Results tables
-    report_lines.append("## Results\n")
-    report_lines.append("### Model Comparison (Single Image)\n")
-    report_lines.append(create_model_comparison_table(results))
-    report_lines.append("\n")
-    
-    report_lines.append("### Batch Size Impact (FP16)\n")
-    report_lines.append(create_batch_size_table(results))
-    report_lines.append("\n")
-    
-    report_lines.append("### Quantization Impact\n")
-    report_lines.append(create_quantization_table(results))
-    report_lines.append("\n")
-    
-    # Findings
-    report_lines.append(summarize_findings(results))
-    report_lines.append("\n")
-    
-    report_content = "".join(report_lines)
-    
-    # Write markdown report
-    output_markdown.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_markdown, "w", encoding="utf-8") as f:
-        f.write(report_content)
-    
+
+    logger.info(f"Loaded {len(rows)} result(s) from {results_csv}")
+
+    models  = _uniq(rows, _COL_MODEL)
+    quants  = _uniq(rows, _COL_QUANT)
+    batches = sorted(_uniq(rows, _COL_BATCH))
+    ts      = rows[0].get("timestamp", "unknown")
+
+    parts = [
+        "# VLM Benchmark Report\n\n",
+        "## Configuration\n",
+        f"- **Generated** : {ts}\n",
+        f"- **Results file** : `{results_csv}`\n",
+        f"- **Total runs** : {len(rows)}\n\n",
+        "## Models Tested\n",
+        *[f"- `{m}`\n" for m in models],
+        "\n",
+        "## Quantization Modes\n",
+        *[f"- `{q}`\n" for q in quants],
+        "\n",
+        "## Batch Sizes\n",
+        *[f"- {b}\n" for b in batches],
+        "\n",
+        "## Results\n\n",
+        "### Single-Image Comparison (batch=1)\n",
+        _table_model_comparison(rows),
+        "\n",
+        "### Batch-Size Impact (fp16)\n",
+        _table_batch_impact(rows),
+        "\n",
+        "### Quantization Impact\n",
+        _table_quant_impact(rows),
+        "\n",
+        _summary(rows),
+    ]
+
+    out_dir = output_markdown.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    output_markdown.write_text("".join(parts), encoding="utf-8")
     logger.info(f"Report saved: {output_markdown}")
-    
-    # Generate charts
-    if MATPLOTLIB_AVAILABLE:
-        chart1_path = output_markdown.parent / "chart_ttft.png"
-        chart2_path = output_markdown.parent / "chart_throughput.png"
-        
-        logger.info("Generating charts...")
-        generate_ttft_chart(results, chart1_path)
-        generate_throughput_chart(results, chart2_path)
+
+    if _HAS_MPL:
+        logger.info("Generating charts …")
+        _chart_ttft(rows, out_dir)
+        _chart_throughput(rows, out_dir)
+        _chart_latency(rows, out_dir)
     else:
-        logger.warning("matplotlib not installed; skipping chart generation")
-    
-    logger.info("\n✓ Report generation complete!")
+        logger.warning("matplotlib not installed — skipping charts")
+
     return True
 
 
-def main():
-    """Main entry point."""
-    parser = argparse.ArgumentParser(
-        description="Generate VLM benchmark report from results CSV"
-    )
+# ──────────────────────────────────────────────────────────────────────
+# CLI entry point
+# ──────────────────────────────────────────────────────────────────────
+
+def _default_results() -> Path:
+    """Default results path: benchmark_results/results.csv next to this package."""
+    return Path(__file__).parent.parent / "benchmark_results" / "results.csv"
+
+
+def _default_output() -> Path:
+    return Path(__file__).parent.parent / "benchmark_results" / "benchmark_report.md"
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+
+    parser = argparse.ArgumentParser(description="Generate VLM benchmark report")
     parser.add_argument(
         "--results",
-        type=str,
-        default="benchmark_results/results.csv",
-        help="Path to results CSV file",
+        default=str(_default_results()),
+        help="Path to results CSV (default: benchmark_results/results.csv)",
     )
     parser.add_argument(
         "--output",
-        type=str,
-        default="benchmark_results/benchmark_report.md",
-        help="Path to output markdown report",
+        default=str(_default_output()),
+        help="Path to output markdown (default: benchmark_results/benchmark_report.md)",
     )
-    
     args = parser.parse_args()
-    
-    setup_logging()
-    
-    results_csv = Path(args.results)
-    output_markdown = Path(args.output)
-    
-    success = generate_report(results_csv, output_markdown)
-    
-    return 0 if success else 1
+
+    ok = generate_report(Path(args.results), Path(args.output))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
